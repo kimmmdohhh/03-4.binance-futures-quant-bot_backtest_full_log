@@ -292,3 +292,432 @@ for ts in all_timestamps:
                 sl = entry - 1.5 * atr if side == 'LONG' else entry + 1.5 * atr
                 tp = entry + 2.5 * (1.5 * atr) if side == 'LONG' else entry - 2.5 * (1.5 * atr)
                 active_positions.append({'symbol': sym, 'side': side, 'entry': entry, 'sl': sl, 'tp': tp, 'risk_usd': balance * RISK_PER_TRADE})
+
+---
+
+## Q7 & A7. 전략 B + 4H ADX(>22) + 본절 보호(1.2R) 개선판 검증
+
+### [개선판 검증] 결과 요약
+
+| 평가 지표 | 결과 수치 |
+| :--- | :--- |
+| **총 거래 횟수** | 94회 (15승 / 32본절 / 47패) |
+| **실질 승률** | 24.19% (본절 제외 기준) |
+| **수익 팩터 (PF)** | 0.66 |
+| **최대 낙폭 (MDD)** | 26.46% |
+| **최대 연속 손실** | 7연패 |
+| **90일 누적 수익** | **-22.95% ($1,000 → $770.55)** |
+
+### 종목별 상세 성과
+
+| 종목 | 거래 횟수 | 수익 팩터 (PF) | 순손익 |
+| :--- | :---: | :---: | :---: |
+| **BTCUSDT** | 32회 | 0.32 | -$171.82 |
+| **ETHUSDT** | 32회 | 0.67 | -$77.98 |
+| **SOLUSDT** | 30회 | 1.11 | +$20.35 |
+
+### 월별 수익률 추이
+
+| 월별 | 거래 횟수 | 순손익 |
+| :--- | :---: | :---: |
+| **2026-08** | 13회 | -$107.21 |
+| **2026-09** | 17회 | +$27.11 |
+| **2026-10** | 36회 | -$131.59 |
+| **2026-11** | 28회 | -$17.76 |
+
+* **원인 분석:** +1.2R 도달 시 본절 이동을 적용하자 기존에 2.5R 익절까지 도달했던 40건 중 25건이 중간 되돌림에 0R로 조기 청산(32본절)되면서 전체 수익률이 -22.95%로 급락함.
+
+<details>
+<summary><b>▶ Q7 실행 파이썬 코드 펼치기 (클릭)</b></summary>
+
+```python
+import requests
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+
+SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']
+INITIAL_BALANCE = 1000.0
+RISK_PER_TRADE = 0.015
+MAX_CONCURRENT_POS = 2
+TAKER_FEE = 0.0005
+MAKER_FEE = 0.0002
+DAYS = 90
+
+def fetch_klines(symbol, interval, days):
+    url = "https://fapi.binance.com/fapi/v1/klines"
+    end_ms = int(datetime.utcnow().timestamp() * 1000)
+    start_ms = int((datetime.utcnow() - timedelta(days=days + 20)).timestamp() * 1000)
+    all_data = []
+    while start_ms < end_ms:
+        params = {'symbol': symbol, 'interval': interval, 'startTime': start_ms, 'limit': 1500}
+        res = requests.get(url, params=params).json()
+        if not res or isinstance(res, dict):
+            break
+        all_data.extend(res)
+        start_ms = res[-1][0] + 1
+    df = pd.DataFrame(all_data, columns=[
+        'open_time', 'open', 'high', 'low', 'close', 'volume',
+        'close_time', 'qav', 'trades', 'taker_base', 'taker_quote', 'ignore'
+    ])
+    df['open_time'] = pd.to_datetime(df['open_time'], unit='ms')
+    for col in ['open', 'high', 'low', 'close', 'volume']:
+        df[col] = df[col].astype(float)
+    df.drop_duplicates(subset=['open_time'], inplace=True)
+    df.set_index('open_time', inplace=True)
+    return df
+
+def calc_adx(df, period=14):
+    up = df['high'].diff()
+    down = -df['low'].diff()
+    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+    tr = pd.concat([
+        df['high'] - df['low'],
+        (df['high'] - df['close'].shift()).abs(),
+        (df['low'] - df['close'].shift()).abs()
+    ], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1/period, adjust=False).mean()
+    plus_di = 100 * pd.Series(plus_dm, index=df.index).ewm(alpha=1/period, adjust=False).mean() / atr
+    minus_di = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=1/period, adjust=False).mean() / atr
+    dx = (abs(plus_di - minus_di) / (plus_di + minus_di)) * 100
+    return dx.ewm(alpha=1/period, adjust=False).mean()
+
+def prepare_indicators(df_1h, df_4h):
+    df_4h['ema20_4h'] = df_4h['close'].ewm(span=20, adjust=False).mean()
+    df_4h['ema50_4h'] = df_4h['close'].ewm(span=50, adjust=False).mean()
+    df_4h['adx_4h'] = calc_adx(df_4h, 14)
+    df_1h['ema50'] = df_1h['close'].ewm(span=50, adjust=False).mean()
+    df_1h['vol_ma20'] = df_1h['volume'].rolling(20).mean()
+    tr = pd.concat([
+        df_1h['high'] - df_1h['low'],
+        (df_1h['high'] - df_1h['close'].shift()).abs(),
+        (df_1h['low'] - df_1h['close'].shift()).abs()
+    ], axis=1).max(axis=1)
+    df_1h['atr'] = tr.rolling(14).mean()
+    df_4h_shifted = df_4h[['ema20_4h', 'ema50_4h', 'adx_4h']].shift(1)
+    merged = df_1h.join(df_4h_shifted, how='left')
+    merged[['ema20_4h', 'ema50_4h', 'adx_4h']] = merged[['ema20_4h', 'ema50_4h', 'adx_4h']].ffill()
+    cutoff = merged.index.max() - timedelta(days=DAYS)
+    return merged[merged.index >= cutoff].copy()
+```
+</details>
+
+---
+
+## Q8 & A8. 전략 B 변형 3종 A/B 비교 (90일)
+
+### [전략 B 변형 3종 A/B 비교] (BTC, ETH, SOL / 1H / 리스크 1.5%)
+
+| 케이스 | 거래 횟수 | 승률 | PF | MDD | 90일 수익률 | 월별 손익 추이 (8월 / 9월 / 10월 / 11월) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Case A (원본 전략 B 기준선)** | 112회 | 35.7% | 1.17 | 18.89% | **+19.66%** | 08월: -$26 / 09월: -$21 / 10월: -$12 / 11월: **+$256** |
+| **Case B (+ 4H EMA 이격도 >= 0.5%)** | 99회 | 34.3% | 1.10 | 23.07% | +9.68% | 08월: -$26 / 09월: -$102 / 10월: -$10 / 11월: +$235 |
+| **Case C (+ 1.5R 50% 분할익절)** | 112회 | 38.4% | 0.97 | 23.17% | -2.92% | 08월: -$53 / 09월: -$68 / 10월: -$58 / 11월: +$149 |
+
+* **결론:** 추세추종 전략에서는 인위적인 필터(Case B)나 분할익절(Case C)이 큰 추세 수익을 깎아먹어 원본(Case A)이 우위.
+
+<details>
+<summary><b>▶ Q8 실행 파이썬 코드 펼치기 (클릭)</b></summary>
+
+```python
+import requests
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+
+SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']
+INITIAL_BALANCE = 1000.0
+RISK_PER_TRADE = 0.015
+MAX_CONCURRENT_POS = 2
+TAKER_FEE = 0.0005
+MAKER_FEE = 0.0002
+DAYS = 90
+
+def fetch_klines(symbol, interval, days):
+    url = "https://fapi.binance.com/fapi/v1/klines"
+    end_ms = int(datetime.utcnow().timestamp() * 1000)
+    start_ms = int((datetime.utcnow() - timedelta(days=days + 20)).timestamp() * 1000)
+    all_data = []
+    while start_ms < end_ms:
+        params = {'symbol': symbol, 'interval': interval, 'startTime': start_ms, 'limit': 1500}
+        res = requests.get(url, params=params).json()
+        if not res or isinstance(res, dict):
+            break
+        all_data.extend(res)
+        start_ms = res[-1][0] + 1
+    df = pd.DataFrame(all_data, columns=[
+        'open_time', 'open', 'high', 'low', 'close', 'volume',
+        'close_time', 'qav', 'trades', 'taker_base', 'taker_quote', 'ignore'
+    ])
+    df['open_time'] = pd.to_datetime(df['open_time'], unit='ms')
+    for col in ['open', 'high', 'low', 'close', 'volume']:
+        df[col] = df[col].astype(float)
+    df.drop_duplicates(subset=['open_time'], inplace=True)
+    df.set_index('open_time', inplace=True)
+    return df
+
+def prepare_indicators(df_1h, df_4h):
+    df_4h['ema20_4h'] = df_4h['close'].ewm(span=20, adjust=False).mean()
+    df_4h['ema50_4h'] = df_4h['close'].ewm(span=50, adjust=False).mean()
+    df_4h['ema_gap_pct'] = (df_4h['ema20_4h'] - df_4h['ema50_4h']).abs() / df_4h['ema50_4h'] * 100
+    df_1h['ema50'] = df_1h['close'].ewm(span=50, adjust=False).mean()
+    df_1h['vol_ma20'] = df_1h['volume'].rolling(20).mean()
+    tr = pd.concat([
+        df_1h['high'] - df_1h['low'],
+        (df_1h['high'] - df_1h['close'].shift()).abs(),
+        (df_1h['low'] - df_1h['close'].shift()).abs()
+    ], axis=1).max(axis=1)
+    df_1h['atr'] = tr.rolling(14).mean()
+    df_4h_shifted = df_4h[['ema20_4h', 'ema50_4h', 'ema_gap_pct']].shift(1)
+    merged = df_1h.join(df_4h_shifted, how='left')
+    merged[['ema20_4h', 'ema50_4h', 'ema_gap_pct']] = merged[['ema20_4h', 'ema50_4h', 'ema_gap_pct']].ffill()
+    cutoff = merged.index.max() - timedelta(days=DAYS)
+    return merged[merged.index >= cutoff].copy()
+```
+</details>
+
+---
+
+## Q9 & A9. 1년(365일) 장기 검증: 원본 전략 B (과최적화 검증)
+
+### [1년(365일) 장기 검증] 원본 전략 B (1H / 리스크 1.5% / 복리)
+
+| 종목 조합 | 총 거래 횟수 | 승률 | PF | MDD | 1년 누적 수익률 | 최종 잔고 ($1,000 시작) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **BTCUSDT, ETHUSDT, SOLUSDT** | 411회 | 30.9% | 0.92 | 50.20% | -25.66% | $743.39 |
+| **ETHUSDT, SOLUSDT** | 315회 | 31.7% | 1.00 | 30.06% | -0.35% | $996.54 |
+
+* **핵심 발견:** 최근 90일 수익(+19.66%)은 11월 급등장 덕분이었으며, 365일 전체 기간에서는 횡보·하락장 승률 하락(30.9%) 및 수수료 누적으로 우하향하는 과최적화(Curve-fitting) 함정 확인.
+
+<details>
+<summary><b>▶ Q9 실행 파이썬 코드 펼치기 (클릭)</b></summary>
+
+```python
+import requests
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+
+INITIAL_BALANCE = 1000.0
+RISK_PER_TRADE = 0.015
+MAX_CONCURRENT_POS = 2
+TAKER_FEE = 0.0005
+MAKER_FEE = 0.0002
+DAYS = 365
+
+def fetch_klines(symbol, interval, days):
+    url = "https://fapi.binance.com/fapi/v1/klines"
+    end_ms = int(datetime.utcnow().timestamp() * 1000)
+    start_ms = int((datetime.utcnow() - timedelta(days=days + 20)).timestamp() * 1000)
+    all_data = []
+    while start_ms < end_ms:
+        params = {'symbol': symbol, 'interval': interval, 'startTime': start_ms, 'limit': 1500}
+        res = requests.get(url, params=params).json()
+        if not res or isinstance(res, dict):
+            break
+        all_data.extend(res)
+        start_ms = res[-1][0] + 1
+    df = pd.DataFrame(all_data, columns=[
+        'open_time', 'open', 'high', 'low', 'close', 'volume',
+        'close_time', 'qav', 'trades', 'taker_base', 'taker_quote', 'ignore'
+    ])
+    df['open_time'] = pd.to_datetime(df['open_time'], unit='ms')
+    for col in ['open', 'high', 'low', 'close', 'volume']:
+        df[col] = df[col].astype(float)
+    df.drop_duplicates(subset=['open_time'], inplace=True)
+    df.set_index('open_time', inplace=True)
+    return df
+
+def prepare_indicators(df_1h, df_4h):
+    df_4h['ema20_4h'] = df_4h['close'].ewm(span=20, adjust=False).mean()
+    df_4h['ema50_4h'] = df_4h['close'].ewm(span=50, adjust=False).mean()
+    df_1h['ema50'] = df_1h['close'].ewm(span=50, adjust=False).mean()
+    df_1h['vol_ma20'] = df_1h['volume'].rolling(20).mean()
+    tr = pd.concat([
+        df_1h['high'] - df_1h['low'],
+        (df_1h['high'] - df_1h['close'].shift()).abs(),
+        (df_1h['low'] - df_1h['close'].shift()).abs()
+    ], axis=1).max(axis=1)
+    df_1h['atr'] = tr.rolling(14).mean()
+    df_4h_shifted = df_4h[['ema20_4h', 'ema50_4h']].shift(1)
+    merged = df_1h.join(df_4h_shifted, how='left')
+    merged[['ema20_4h', 'ema50_4h']] = merged[['ema20_4h', 'ema50_4h']].ffill()
+    cutoff = merged.index.max() - timedelta(days=DAYS)
+    return merged[merged.index >= cutoff].copy()
+```
+</details>
+
+---
+
+## Q10 & A10. 1년(365일) 4H 메인 3대 대안 엔진 검증
+
+### [1년(365일) 3대 대안 엔진 검증] (BTC, ETH, SOL / 4H 메인 / 손익비 1:2.0)
+
+| 매매 엔진 | 거래 횟수 | 승률 | 수익 팩터 (PF) | 최대 낙폭 (MDD) | 1년 누적 수익률 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **엔진 1 (일봉 추세 + 4H 변동성 돌파)** | 269회 | 33.8% | 0.92 | 39.16% | -19.26% |
+| **엔진 2 (4H 스윙 EMA20 눌림목 + RSI)** | 144회 | 32.6% | 0.87 | 31.30% | -16.94% |
+| **엔진 3 (볼린저 스퀴즈 압축 돌파)** | 110회 | 30.0% | 0.76 | 32.05% | -24.92% |
+
+* **원인 분석:** 코인 선물 특유의 청산 빔(Wick) 및 가짜 돌파 빈발로 인해 고정 손절/고정 익절(1:2.0) 구조의 추세 전략들이 1년 전체 기간에서 모두 마이너스 기록.
+
+<details>
+<summary><b>▶ Q10 실행 파이썬 코드 펼치기 (클릭)</b></summary>
+
+```python
+import requests
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+
+SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']
+INITIAL_BALANCE = 1000.0
+RISK_PER_TRADE = 0.015
+MAX_CONCURRENT_POS = 2
+TAKER_FEE = 0.0005
+MAKER_FEE = 0.0002
+DAYS = 365
+
+def fetch_klines(symbol, interval, days):
+    url = "https://fapi.binance.com/fapi/v1/klines"
+    end_ms = int(datetime.utcnow().timestamp() * 1000)
+    start_ms = int((datetime.utcnow() - timedelta(days=days + 30)).timestamp() * 1000)
+    all_data = []
+    while start_ms < end_ms:
+        params = {'symbol': symbol, 'interval': interval, 'startTime': start_ms, 'limit': 1500}
+        res = requests.get(url, params=params).json()
+        if not res or isinstance(res, dict):
+            break
+        all_data.extend(res)
+        start_ms = res[-1][0] + 1
+    df = pd.DataFrame(all_data, columns=[
+        'open_time', 'open', 'high', 'low', 'close', 'volume',
+        'close_time', 'qav', 'trades', 'taker_base', 'taker_quote', 'ignore'
+    ])
+    df['open_time'] = pd.to_datetime(df['open_time'], unit='ms')
+    for col in ['open', 'high', 'low', 'close', 'volume']:
+        df[col] = df[col].astype(float)
+    df.drop_duplicates(subset=['open_time'], inplace=True)
+    df.set_index('open_time', inplace=True)
+    return df
+
+def calc_rsi(series, period=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/period, adjust=False).mean()
+    rs = gain / loss
+    return 100 - (100 / (1 + rs))
+
+def prepare_4h_data(df_4h, df_1d):
+    df_1d['ema50_1d'] = df_1d['close'].ewm(span=50, adjust=False).mean()
+    df_1d_shifted = df_1d[['ema50_1d']].shift(1)
+    df = df_4h.copy()
+    df['ema20'] = df['close'].ewm(span=20, adjust=False).mean()
+    df['ema50'] = df['close'].ewm(span=50, adjust=False).mean()
+    df['rsi'] = calc_rsi(df['close'], 14)
+    df['vol_ma20'] = df['volume'].rolling(20).mean()
+    tr = pd.concat([
+        df['high'] - df['low'],
+        (df['high'] - df['close'].shift()).abs(),
+        (df['low'] - df['close'].shift()).abs()
+    ], axis=1).max(axis=1)
+    df['atr'] = tr.rolling(14).mean()
+    df['prev_range'] = (df['high'] - df['low']).shift(1)
+    df['bb_mid'] = df['close'].rolling(20).mean()
+    df['bb_std'] = df['close'].rolling(20).std()
+    df['bb_upper'] = df['bb_mid'] + 2 * df['bb_std']
+    df['bb_lower'] = df['bb_mid'] - 2 * df['bb_std']
+    df['bb_width'] = (df['bb_upper'] - df['bb_lower']) / df['bb_mid']
+    df['bb_width_pct'] = df['bb_width'].rolling(100).rank(pct=True)
+    df = df.join(df_1d_shifted, how='left')
+    df['ema50_1d'] = df['ema50_1d'].ffill()
+    cutoff = df.index.max() - timedelta(days=DAYS)
+    return df[df.index >= cutoff].copy()
+```
+</details>
+
+---
+
+## Q11 & A11. 패러다임 전환 3종 1년(365일) 검증 (최종 생존 전략 도출)
+
+### [패러다임 전환 3종 검증] (BTC, ETH, SOL / 4H / 리스크 1.5%)
+
+| 패러다임 | 거래 횟수 | 승률 | 수익 팩터 (PF) | 최대 낙폭 (MDD) | 1년 누적 수익률 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **패러다임 A (양방향 돈치안 돌파 + 무제한 트레일링)** | 79회 | 24.1% | 0.75 | 32.07% | -15.91% |
+| **패러다임 B (과매도/과매수 역추세 평균회귀)** | 63회 | 55.6% | 1.10 | 10.70% | **+4.32%** |
+| **패러다임 C (롱 전용 돈치안 돌파 + 무제한 트레일링)** | 27회 | 18.5% | 0.47 | 15.81% | -14.04% |
+
+### 최종 결론
+* 전체 기간의 약 80%를 차지하는 횡보·박스권 및 청산 빔(Wick) 환경에서는 돌파·추세추종보다 **공포 투매/과열 구간에서 반대로 진입해 평균 가격(중심선) 회귀만 먹고 빠지는 패러다임 B(역추세 평균회귀)**가 유일하게 1년 플러스 수익(+4.32%) 및 최저 MDD(10.70%)를 기록하며 생존함.
+
+<details>
+<summary><b>▶ Q11 실행 파이썬 코드 펼치기 (클릭)</b></summary>
+
+```python
+import requests
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+
+SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']
+INITIAL_BALANCE = 1000.0
+RISK_PER_TRADE = 0.015
+MAX_CONCURRENT_POS = 2
+TAKER_FEE = 0.0005
+MAKER_FEE = 0.0002
+DAYS = 365
+
+def fetch_klines(symbol, interval, days):
+    url = "https://fapi.binance.com/fapi/v1/klines"
+    end_ms = int(datetime.utcnow().timestamp() * 1000)
+    start_ms = int((datetime.utcnow() - timedelta(days=days + 35)).timestamp() * 1000)
+    all_data = []
+    while start_ms < end_ms:
+        params = {'symbol': symbol, 'interval': interval, 'startTime': start_ms, 'limit': 1500}
+        res = requests.get(url, params=params).json()
+        if not res or isinstance(res, dict):
+            break
+        all_data.extend(res)
+        start_ms = res[-1][0] + 1
+    df = pd.DataFrame(all_data, columns=[
+        'open_time', 'open', 'high', 'low', 'close', 'volume',
+        'close_time', 'qav', 'trades', 'taker_base', 'taker_quote', 'ignore'
+    ])
+    df['open_time'] = pd.to_datetime(df['open_time'], unit='ms')
+    for col in ['open', 'high', 'low', 'close', 'volume']:
+        df[col] = df[col].astype(float)
+    df.drop_duplicates(subset=['open_time'], inplace=True)
+    df.set_index('open_time', inplace=True)
+    return df
+
+def calc_rsi(series, period=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/period, adjust=False).mean()
+    return 100 - (100 / (1 + gain / loss))
+
+def prepare_data(df_4h, df_1d):
+    df_1d['ema100_1d'] = df_1d['close'].ewm(span=100, adjust=False).mean()
+    df_1d_shifted = df_1d[['ema100_1d']].shift(1)
+    df = df_4h.copy()
+    df['rsi'] = calc_rsi(df['close'], 14)
+    tr = pd.concat([
+        df['high'] - df['low'],
+        (df['high'] - df['close'].shift()).abs(),
+        (df['low'] - df['close'].shift()).abs()
+    ], axis=1).max(axis=1)
+    df['atr'] = tr.rolling(14).mean()
+    df['dc_high'] = df['high'].rolling(48).max().shift(1)
+    df['dc_low'] = df['low'].rolling(48).min().shift(1)
+    df['bb_mid'] = df['close'].rolling(20).mean()
+    df['bb_std'] = df['close'].rolling(20).std()
+    df['bb_lower'] = df['bb_mid'] - 2.2 * df['bb_std']
+    df['bb_upper'] = df['bb_mid'] + 2.2 * df['bb_std']
+    df = df.join(df_1d_shifted, how='left')
+    df['ema100_1d'] = df['ema100_1d'].ffill()
+    cutoff = df.index.max() - timedelta(days=DAYS)
+    return df[df.index >= cutoff].copy()
+```
+</details>
