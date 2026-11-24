@@ -294,6 +294,8 @@ for ts in all_timestamps:
                 active_positions.append({'symbol': sym, 'side': side, 'entry': entry, 'sl': sl, 'tp': tp, 'risk_usd': balance * RISK_PER_TRADE})
 
 ---
+```
+</details>
 
 ## Q7 & A7. 전략 B + 4H ADX(>22) + 본절 보호(1.2R) 개선판 검증
 
